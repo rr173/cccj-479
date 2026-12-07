@@ -1,78 +1,134 @@
-# 学校联合考试扫描阅卷后端
+# 学校联合考试扫描阅卷 + 跨校招生补录后端
 
-两个**各自独立启停、各持数据库**的 Python + SQLite HTTP 服务(仅标准库,无第三方依赖):
+Python + SQLite(仅标准库,无第三方依赖),每个业务服务**独立启停、各持一个数据库**,
+彼此只通过真实 HTTP 调用协作。
 
-| 服务 | 文件 | 默认端口 | 数据库 |
-|---|---|---|---|
-| 编目 | `catalog_service.py` | 8001 (`CATALOG_PORT`) | `CATALOG_DB`(默认 `./catalog.db`) |
-| 阅卷 | `grading_service.py` | 8002 (`GRADING_PORT`) | `GRADING_DB`(默认 `./grading.db`) |
+| 服务 | 文件 | 默认端口 / 环境变量 | 数据库 | 归属 |
+|---|---|---|---|---|
+| 编目 | `catalog_service.py` | 8001 `CATALOG_PORT` | `CATALOG_DB` | 阅卷方 |
+| 阅卷 | `grading_service.py` | 8002 `GRADING_PORT` | `GRADING_DB` | 阅卷方 |
+| 招生办 | `admissions_service.py` | 8011 `ADMISSIONS_PORT` | `ADMISSIONS_DB` | 招生办 |
+| 学校(每校一个进程) | `school_service.py` | `SCHOOL_PORT` | `SCHOOL_DB` | 各校 |
 
-编目 → 阅卷为单向事件流(编目 outbox → 阅卷 inbox,带回执);阅卷不回传任何信息。
-不处理图片:扫描页在阅卷侧只体现为"获准图像代理标记"(`pxy-...`)。
+数据流:
+- 阅卷:编目 → 阅卷为单向事件流(outbox → inbox 带回执);阅卷不回传任何信息。
+- 补录:招生办开批时**拉取**阅卷 `GET /results` 与本批报名数据,并**拉取**各校项目登记;
+  放号只在招生办一侧完成。正式席位变化由招生办用 outbox 推给对应学校
+  (校方按事件号幂等、按校内连续序号 `seq` 防乱序)。名额变更由学校提交给招生办。
+
+> 编写约束:两个既有服务的 `httpsrv.py`、业务逻辑、接口和 `demo_three_schools.py` 均未改动;
+> 补录只新增文件并复用同一套极简 HTTP 框架。
 
 ## 快速开始
 
 ```bash
 cd exam_system
-python3 demo_three_schools.py        # 自动起停两个服务,跑通三校样例全流程(含断言)
-
-# 真实接口重放:另起一套空库服务后
-CATALOG_DB=/tmp/c.db GRADING_URL=http://127.0.0.1:8002 python3 catalog_service.py &
-GRADING_DB=/tmp/g.db python3 grading_service.py &
-python3 replay_client.py replay_log.jsonl   # 重放 demo 记录的 99 条真实调用
+python3 demo_three_schools.py           # 既有阅卷流程(13 阶段,含断言)
+python3 demo_supplement.py              # 跨校补录全流程(6 服务、10 阶段、含断言)
+python3 test_supplement_concurrency.py  # 补录并发/幂等/一致性自检
+python3 replay_supplement.py --selftest # 在全新空库上重放补录样例并断言结果一致
 ```
 
-## 规则实现对照
+`demo_supplement.py` 与并发自检都是自起的临时/整目录服务,跑完自动停进程;
+`--selftest` 用 `tempfile` 起一套新空库重放 `replay_supplement.jsonl`(252 条真实调用),
+结束后无论成败都清理进程与临时目录。
 
-**编目侧**
-- 扫描接收 `POST /scans`:携带不透明扫描号、封条组、封条、正反面、页序候选、考生学校;
-  `equal_to`/`entity_id` 表明相等扫描 → 同一实体,不新建。归卷只按实体进行,
-  一份实体页无论几份相等扫描都只用一次;监考更正(`POST /corrections`)改归属后亦然。
-- 归卷推断 `POST /infer`:对一个封条组回溯枚举全部合法归卷,约束为
-  版式(页序候选 ⊆ 印版槽位)、封条(同封条必同答卷)、实体排他(实体至多一次、槽位至多一实体)。
-- 发卷规则:某题组的全部必需页在**所有**合法归卷中都落在同一答卷、同一题组、同一页序
-  (且必需实体集一致)才发卷,生成临时码;否则暂不发。无解时贪心求极大可满足封条子集,
-  其余封条隔离(`quarantined`),未隔离封条照常发卷;更正可解除隔离。
-- 重试发卷 `POST /reissue`:重发同一临时码事件,阅卷侧幂等,指派不变。
-- 补证 `POST /entity_merge`:两实体并为同一实体页;受影响临时码重算实体题组键,
-  键迁移发 rekey、键相撞发 merge 事件。
-- 事件一律先入 outbox,后台线程按序投递;回执延迟/丢失自动重试,
-  阅卷侧按事件号幂等去重(至多一次生效)。重启后 outbox 状态不丢。
+## 补录规则实现对照
 
-**阅卷侧**
-- 匿名:阅卷接口(`GET /teacher/{id}/tasks`、`POST /open`)只返回临时码、题组名、
-  图像代理标记;原始扫描号、页序候选、考生学校从不进入阅卷库
-  (回避学校集合仅以内部字段保存用于指派校验,不外显;实体题组键以散列传输)。
-- 指派 `POST /assign`:每组恰好两名老师,均不与考生同校、彼此不同校;
-  已存在指派则原样返回(**只能取同一指派**)。取消指派 `POST /assignments/cancel`
-  不影响已阅事实。
-- 已阅事实 `POST /open`:实际打开即按(实体题组, 阅卷人)落库,取消指派、
-  补证归并、双侧重启后均保留;评分前必须先开卷。
-- 归并:收到 merge 事件后按实体题组归并已阅事实(打开次数合并、首开时间取早)与分数;
-  同一阅卷人在归并后的实体题组上有两份有效分 → 全部转 `needs_review`,
-  经 `POST /review` 人工复核定为一份才可采用,**永不计作两份**。
-- 汇总 `GET /results`:每题组至少两份有效分(每人至多一份)后取平均;
-  按答卷汇总总分,任一题组缺有效分则该答卷**待评**。
+**开批 `POST /batches`** (`request_id`、`batch_id`、`notify_ttl_s`、`results`、
+`sheet_keys`、`preferences`,可选 `schools` 覆盖 `ADMISSIONS_SCHOOLS`)
+- `results`:阅卷 `GET /results` 原样或 `{sheets:[...]}`;只取 `status=done` 的 `total`。
+- `sheet_keys`:考号 ↔ `sheet_key` **一一对应**(同一考号重复映射 → 409)。
+- `preferences`:每考生按偏好排列的项目号;项目号本批唯一、只归一所学校
+  (开批时向各校 `/projects` 拉取,跨校重号 → 409;未知项目 → 404;偏好内重复 → 409)。
+- **排位依据在开批瞬间冻结**(写入 `basis_at` 和快照);之后阅卷再改分也不影响本批。
+- 缺成绩/待评(`status != done` 或汇总里没有该 `sheet_key`)**不发通知**,但仍可退出/查询。
+- 快照、排位表、志愿、截止时长全部落库;重复开批 → 409,同一 `request_id` 重送取回原结果。
+
+**放号 `POST /batches/{id}/dispatch`**
+- 顺序:总分降序,同分按考号字典序。
+- 每名考生同一时间**至多一份有效通知**(`holds` 表唯一约束)。
+- 只考虑:未谢绝/未逾期(未被 `closed`)、且**严格比当前正式席位更靠前**的志愿;
+  无正式席位时考虑全部符合条件志愿。席位 = `capacity - (有效通知 + 正式录取)`。
+- 本轮发出的通知**立即占用**席位(计入 `used`),并在同一事务内落库。
+
+**答复**
+- `POST /notices/{id}/accept` / `/decline`(`request_id`)。
+- 截止按**服务端时间**判定(可从中断处恢复):每次访问先 `settle_expired()` 把过期通知
+  转 `expired`、归还席位、把该考生对项目加入 `closed`(谢绝同理),故本批不再收同项目通知。
+- 确认首份通知即**正式录取**。确认升档时,在一个事务内先删旧正式席位并发 `seat_release`,
+  再写新正式席位并发 `seat_accept` —— 任何一方查询要么看到旧的、要么看到新的完整状态,
+  不会出现"两校同时正式录取"。
+- 确认前仍保有原正式席位(查询显示 `acceptance` + `pending_notice`)。
+- 考生退出本批 `POST /batches/{id}/candidates/{no}/withdraw`:归还正式席位与未答复通知,
+  状态转 `exited`,此后不再放号。
+
+**名额调整(校方 `POST /quota`,招生办 `POST /quota_change`)**
+- 增额:立即可用。校方先把请求写入本地 `quota_queue` 再提交;招生办停机时请求保持
+  `queued`,后台每 2 秒重试,**恢复联通后自动补办**(可重启用同一 `request_id` 继续办结)。
+- 减额:先核实空闲。空闲够 → 直接生效;有在途通知导致无法确认 → 返回 202
+  `pending_verification`(不先行减额),校方保持 `awaiting_verification` 并以同一请求编号
+  重试,直到办结。
+- 同一 `request_id`:招生办返回原办理结果,不会重复增减。
+
+**查询**
+- 招生办:考生 `GET /candidates/{no}`(正式席位、`pending_notice`、**历次答复**
+  `answers`:通知号/项目/志愿序/状态/创建/截止/答复时间/原因);
+  批次 `GET /batches/{id}/state`;按请求号 `GET /requests/{rid}`。
+- 校方:`GET /roster`(**正式名册**,招生办可达时以其为准,未完成的交换只显示完整一侧)、
+  `GET /usage`(项目名额使用:容量/已用/在途通知/空闲,以招生办账为准)、
+  `GET /candidates`、`POST /sync`。招生办停机时返回 `source=local_mirror` + `stale`,
+  本地镜像按 `seq` 连续应用,同样不显示未确认状态。
+
+**幂等与重启**
+- 招生办所有写接口的 `request_id` 落 `requests` 表;重送回原 code/响应体。
+  通知号、临时码都按业务键派生,保证重放可复现。
+- 各校 `inbox` 按 `event_id` 去重、按**每校连续 `seq`** 应用;缺口不生效(绝不乱序)。
+- 所有状态在 SQLite WAL 落库,重启后保持。
 
 ## 主要接口
 
-编目:`POST /templates` `/seal_groups` `/scans` `/corrections` `/entity_merge`
-`/infer` `/reissue` `/flush`,`GET /status` `/receipts` `/health`
+招生办 `8011`:
+- `POST /batches` 开批;`POST /batches/{id}/dispatch` 放号
+- `POST /notices/{id}/accept`、`/notices/{id}/decline`
+- `POST /batches/{id}/candidates/{no}/withdraw` 退出
+- `POST /quota_change`(校方提交)、`GET /quota_change` 结果按 `/requests/{rid}`
+- `GET /candidates/{no}`、`GET /batches/{id}/state`、`GET /schools/{sid}/roster|projects`
+- `GET /outbox`、`POST /flush`、`GET /requests/{rid}`、`GET /health`
+- 测试钩子 `POST /admin/advance_clock`(只推进招生办服务端时钟)
 
-阅卷:`POST /inbox` `/teachers` `/assign` `/assignments/cancel` `/open` `/score`
-`/review`,`GET /teacher/{id}/tasks` `/results` `/read_facts` `/admin/state` `/health`,
-`POST /admin/set_delay`(回执延迟测试钩子)
+学校 `SCHOOL_PORT`:
+- `POST /projects` 登记项目(项目号+名额);`GET /projects`
+- `POST /quota` 名额申请(`request_id`);`GET /quota/{rid}`、`GET /quota`
+- `POST /inbox` 接收席位事件;`GET /roster`、`GET /usage`、`GET /candidates`、`POST /sync`、`GET /health`
 
-## 三校样例(demo_three_schools.py)
+## 跨校补录样例(`demo_supplement.py`)
 
-一中/二中/三中三所学校,13 个阶段:相等扫描同实体 → 归卷推断发卷 → 指派约束拒绝
-→ 匿名视图检查 → 开卷评分 → 回执延迟重试不重复 → 取消指派保留已阅/重试同一指派 →
-封条无解隔离与解除 → 双侧重启状态保持 → 补证归并转人工复核 → 复核定为一份 →
-汇总与缺项待评。最终:一中答卷 267.0、二中答卷 258.5、SG3 答卷待评。
+三校 S1/S2/S3 各一进程,共 6 个服务、11 个阶段:
+
+1. 沿用阅卷流程:8 张答卷 → 推断发卷 → 指派/开卷/评分 → `/results` 8 张 `done`;
+2. 三校登记项目(S1: P-A≤1/P-B≤2,S2: P-C≤3/P-D≤3,S3: P-E≤2);
+3. 开批:快照 + 一一对应 + 志愿 + 60 秒 TTL;缺成绩 c4 不发通知;重复开批 409;
+4. 首次放号:8 份通知,顺序 = 总分降序;P-C/P-D 满额;`D1` 重送不重复占位;
+5. 答复:确认 5 份、谢绝 1 份、逾期 1 份(推进服务端时钟);谢绝后再确认 409;逾期归还席位;
+6. 第二轮:谢绝/逾期项目不开;c6 升档 P-C(释放 P-D);c8 通知在途;
+7. c2 退出归还 P-A;c1 收到升档通知(仍正式在 P-C),确认后原子换位并释放 P-C;
+   升档前查两校名册确认无半程状态;重送升档请求取回原 seq;
+8. 名额:收回 P-C 空闲;P-E 有在途通知、无空位 → 202 待核实;c8 退出后同请求号办结;
+9. 招生办停机 → S1 增额请求持久 `queued` → 恢复自动补办 → 重启招生办状态仍在 →
+   c9 用新席位升档 P-A 并释放 P-B;P-B 收回 1 席,重送不重复减额;
+10. 阅卷侧改分不影响已冻结依据;D6 重送原结果;S1 重启名册保持;校方查询退镜像;
+    席位事件重送去重;招生办/校方查询 + 跨校一致性;最终 6 名录取 3 名退出/未放号。
+
+**最终**:c1→P-A, c3→P-E, c5→P-B, c6→P-C, c7→P-D, c9→P-A;
+c2(退出)、c4(缺成绩)、c8(退出)未录取。项目使用与各校名额见断言。
 
 ## 说明与取舍
 
-- 合法归卷枚举上限 500(`SOL_CAP`),超限保守不发卷;答卷编号按字典序规范化消除对称解。
-- 汇总时"两份有效分"实现为:至少两名不同阅卷人各一份有效分后取平均;
-  同一人对同一实体题组的有效分恒不超过一份(复核机制保证)。
-- 实体号/临时码/分数号由业务键确定派生(SHA1 截断),使接口重放可复现同一流程。
+- 排位与名额占用是"每批全局单点",招生办用 `BEGIN IMMEDIATE` 串行化写事务
+  (SQLite 单写者),足以支撑校际补录这种量级;更大规模需换真正的并发数据库。
+- 校方名册是招生办正式状态的镜像 + 事件回放;招生办可达时查询直接读权威账,
+  不可达时退回本地镜像并显式 `stale`,避免把"未完成的交换"当作已确认。
+- 减额只在自己账上"空闲不足"时才转 `pending_verification`/`rejected`;在途通知若已逾期,
+  访问即先结算,故同一请求号重试总能收敛。
+- 既有阅卷/编目服务与其样例保持原样;补录样例为便于断言使用了招生办测试钩子推进时钟。
