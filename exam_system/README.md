@@ -5,6 +5,12 @@
 > `exam_common.py`(含最优改签求解器),样例 `demo_exam_reassign.py`,自检 `test_exam_solver.py`。
 > 仅新增文件,未改动下列既有服务。
 
+> **校际费用清算**为同一框架新增的独立功能,完整接口用法与三校样例见
+> [`README_settlement.md`](README_settlement.md):`clearing_service.py`(清算后端,8050)+
+> `bank_service.py`(持久化模拟银行,8051)+ `settlement_common.py`(排序冲抵纯函数);
+> 样例 `demo_settlement.py`(部分付款后更正费用并结出反向下一轮),自检 `test_settlement.py`。
+> 仅新增文件,未改动既有服务与 `httpsrv.py`。
+
 Python + SQLite(仅标准库,无第三方依赖),每个业务服务**独立启停、各持一个数据库**,
 彼此只通过真实 HTTP 调用协作。
 
@@ -32,6 +38,8 @@ python3 demo_three_schools.py           # 既有阅卷流程(13 阶段,含断言
 python3 demo_supplement.py              # 跨校补录全流程(6 服务、10 阶段、含断言)
 python3 test_supplement_concurrency.py  # 补录并发/幂等/一致性自检
 python3 replay_supplement.py --selftest # 在全新空库上重放补录样例并断言结果一致
+python3 demo_settlement.py              # 校际费用清算三校样例(银行故障/重启/更正反向轮)
+python3 test_settlement.py              # 清算冲抵规则 + 并发发起 + 幂等 + 恢复自检
 ```
 
 `demo_supplement.py` 与并发自检都是自起的临时/整目录服务,跑完自动停进程;
@@ -137,3 +145,32 @@ c2(退出)、c4(缺成绩)、c8(退出)未录取。项目使用与各校名额�
 - 减额只在自己账上"空闲不足"时才转 `pending_verification`/`rejected`;在途通知若已逾期,
   访问即先结算,故同一请求号重试总能收敛。
 - 既有阅卷/编目服务与其样例保持原样;补录样例为便于断言使用了招生办测试钩子推进时钟。
+
+## 校际费用清算(新增,详见 [`README_settlement.md`](README_settlement.md))
+
+联考结束后结清各校垫付的机房/监考费,新增两个独立进程 + 一个纯函数模块,
+各持 SQLite、只通过真实 HTTP 协作:
+
+| 服务 | 文件 | 默认端口 / 环境变量 | 数据库 | 归属 |
+|---|---|---|---|---|
+| 清算后端 | `clearing_service.py` | 8050 `CLEARING_PORT` | `CLEARING_DB` | 联考办财务 |
+| 模拟银行 | `bank_service.py` | 8051 `BANK_PORT` | `BANK_DB` | 资金通道(独立运行、持久付款状态) |
+| 冲抵纯函数 | `settlement_common.py` | — | — | — |
+
+- 财务按批次登记参与学校与费用单(固定单号、应付校、垫付校、非负整数分);
+  费用单按版本管理,更正生成新版本并取代此前待确认版本,由两所学校分别确认;
+  双方确认前沿用上一份已确认版本,无已确认版本的单不纳入,金额改 0 确认即冲销。
+- 发起轮次以发起时已确认费用为依据,按
+  `余额=应付-应收-此前实转+此前实收` 算账;正余额校(编号升序)向负余额校
+  (编号升序)双指针依次冲抵,指令编号 `CLR-{批次}-R{轮}-T{序}` 固定不可变;
+  同 `request_id` 重送取回原轮,并发发起由事务+活动轮门禁保证不产生重叠指令;
+  上一轮全部指令在银行终态(`paid`/`closed`)且实付总额核清后才允许下一轮;
+  净额全零返回"无需转账"。
+- 清算端区分 `new/pending_verify/accepted/partial/paid/closed`:受理答复丢失、
+  付款进度迟到/重复、银行或清算重启后,一律按原固定编号查回核实,银行按编号与
+  `payment_id` 幂等,做到不重复扣款、不把未知当未付;银行支持分次支付、关闭
+  未付部分、查回结果与丢答复故障钩子。
+- 关键样例:`demo_settlement.py` 三校 10 阶段真实 HTTP——部分付款 80000 后
+  费用由 100000 更正为 50000 并在银行办理期间确认,第一轮关余 20000、
+  经停机/重启核清,第二轮结出反向指令 `S1→S2 30000`,第三轮零净额。
+  `test_settlement.py` 锁定冲抵规则、8 线程并发发起、同号重放与全部故障恢复不变量。
