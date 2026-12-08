@@ -1,5 +1,10 @@
 # 学校联合考试扫描阅卷 + 跨校招生补录后端
 
+> **联考检录/机房停用改签**为同框架新增的独立功能,见 [`README_exam.md`](README_exam.md):
+> `admin_service.py`(教务,8031)+ `station_service.py`(每考点一个进程,8041)+
+> `exam_common.py`(含最优改签求解器),样例 `demo_exam_reassign.py`,自检 `test_exam_solver.py`。
+> 仅新增文件,未改动下列既有服务。
+
 Python + SQLite(仅标准库,无第三方依赖),每个业务服务**独立启停、各持一个数据库**,
 彼此只通过真实 HTTP 调用协作。
 
